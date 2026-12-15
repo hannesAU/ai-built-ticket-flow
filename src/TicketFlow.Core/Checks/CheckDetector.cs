@@ -37,7 +37,8 @@ public static partial class CheckDetector
     public const string Skip = "none";
     private const int MaxDepth = 3;
 
-    private static readonly HashSet<string> Pruned = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>Folders never searched for projects or sources (also used by the Migrations page's DbContext detection).</summary>
+    internal static readonly HashSet<string> Pruned = new(StringComparer.OrdinalIgnoreCase)
     {
         ".git", ".vs", ".idea", ".vscode", ".github", "node_modules", "bin", "obj", "packages", "dist", "TestResults", "artifacts",
     };

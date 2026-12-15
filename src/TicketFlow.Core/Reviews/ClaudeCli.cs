@@ -21,9 +21,14 @@ public sealed record ClaudeRunRequest(
     public IReadOnlyList<string> AddDirs { get; init; } = [];
     /// <summary>Local mode: extra deny rules (files Claude must never read).</summary>
     public IReadOnlyList<string> Deny { get; init; } = [];
+    /// <summary>Structured output schema (default: the review schema).</summary>
+    public string? Schema { get; init; }
+    /// <summary>Appended system prompt (default: the review prompt of the mode).</summary>
+    public string? SystemPrompt { get; init; }
 }
 
-public enum ReviewMode { Remote, Local }
+/// <summary>Remote = someone else's PR through ./pr.sh; Local = your own ticket, read-only file tools; NoTools = everything is in the prompt.</summary>
+public enum ReviewMode { Remote, Local, NoTools }
 
 /// <summary>What one headless run produced. Output is the structured output (null when the run failed).</summary>
 public sealed record ClaudeRunResult(bool Ok, string? Error, JsonNode? Output, double? CostUsd, int? Turns, string? Model, int Denials);
@@ -100,9 +105,10 @@ public sealed class ClaudeCli : IClaudeRunner
         {
             "-p",
             "--output-format", "stream-json", "--verbose",
-            "--json-schema", ReviewPrompt.Schema,
-            "--append-system-prompt", local ? TicketReview.SystemPrompt : ReviewPrompt.SystemPrompt,
-            "--tools", local ? "Read,Grep,Glob" : "Bash",
+            "--json-schema", req.Schema ?? ReviewPrompt.Schema,
+            "--append-system-prompt", req.SystemPrompt ?? (local ? TicketReview.SystemPrompt : ReviewPrompt.SystemPrompt),
+            // "" = no tools at all (only the structured output)
+            "--tools", req.Mode switch { ReviewMode.Local => "Read,Grep,Glob", ReviewMode.NoTools => "", _ => "Bash" },
             "--permission-mode", "dontAsk",
             "--setting-sources", local ? "user" : "local",
             "--strict-mcp-config",
@@ -120,7 +126,7 @@ public sealed class ClaudeCli : IClaudeRunner
                 a.AddRange(req.Deny);
             }
         }
-        else
+        else if (req.Mode == ReviewMode.Remote)
         {
             a.Add("--allowedTools");
             a.AddRange(ReviewPrompt.AllowedTools);

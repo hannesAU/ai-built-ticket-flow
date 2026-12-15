@@ -101,6 +101,32 @@ public class WorkflowTests
     }
 
     [Fact]
+    public async Task Overlapping_pr_polls_never_apply_a_stale_response()
+    {
+        await using var h = await Harness.CreateAsync("A");
+        await h.Write("A", "a.txt", "line1\nMINE\nline3\n");
+        await h.OpOk("assign", new { ticket = "PROJ-8", description = "Mine", type = "feat" });
+        await h.OpOk("commit", new { key = "PROJ-8" });
+        await h.OpOk("push", new { key = "PROJ-8" });
+        await h.W.PollPrsAsync();
+        h.W.State().Tickets.Single().Stage.ShouldBe(Stages.Review);
+
+        var notes = new List<Notification>();
+        h.W.Notified += n => { lock (notes) notes.Add(n); };
+        // the first poll's response (taken before the approval) arrives after the second poll's
+        h.GitHub.AfterGetPrs = call => call == 1 ? Task.Delay(300) : Task.CompletedTask;
+
+        var slow = h.W.PollPrsAsync();
+        await Task.Delay(50);
+        h.GitHub.Approve("A", "feat/PROJ-8");
+        var fast = h.W.PollPrsAsync();
+        await Task.WhenAll(slow, fast);
+
+        h.W.State().Tickets.Single().Stage.ShouldBe(Stages.Ready);
+        notes.Count(n => n.Body.Contains("Approved")).ShouldBe(1);
+    }
+
+    [Fact]
     public async Task Pr_merged_outside_the_app_can_be_completed()
     {
         await using var h = await Harness.CreateAsync("A");
@@ -294,6 +320,86 @@ public class WorkflowTests
         t.Key.ShouldBe("PROJ-4_2");
         t.Description.ShouldBe("Four");
         t.Legs.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task Rename_moves_unpushed_ticket_to_new_key_in_every_repo()
+    {
+        await using var h = await Harness.CreateAsync("A", "B");
+        await h.Write("A", "a.txt", "a\n");
+        await h.Write("B", "b.txt", "b\n");
+        await h.OpOk("assign", new { ticket = "PROJ-1", description = "Wrong number", type = "fix" });
+        await h.OpOk("commit", new { key = "PROJ-1" }); // parks the ticket: committed, not checked out
+
+        var p = await h.OpOk("rename", new { key = "PROJ-1", newTicket = "proj-2" });
+        p.Key.ShouldBe("PROJ-2");
+        (await h.Run(h.Work("A"), "branch", "--list", "wip/PROJ-1")).ShouldBeEmpty();
+        await h.OpOk("resume", new { key = "PROJ-2" });
+        (await h.Branch("A")).ShouldBe("wip/PROJ-2");
+        (await h.Branch("B")).ShouldBe("wip/PROJ-2");
+        h.Read("A", "a.txt").ShouldBe("a\n");
+        var t = (await h.State()).Tickets.Single();
+        t.Key.ShouldBe("PROJ-2");
+        t.Description.ShouldBe("Wrong number");
+        t.Type.ShouldBe("fix");
+        t.Legs.Count.ShouldBe(2);
+
+        // same ticket again is refused
+        (await h.Preview("rename", new { key = "PROJ-2", newTicket = "PROJ-2" })).Blockers.ShouldContain(b => b.Contains("already PROJ-2"));
+    }
+
+    [Fact]
+    public async Task Rename_virtual_ticket_to_a_ticket_number()
+    {
+        await using var h = await Harness.CreateAsync("A");
+        await h.Write("A", "a.txt", "tidy\n");
+        await h.OpOk("assign", new { ticket = "", description = "Tidy build scripts", type = "chore" });
+
+        // checked out with uncommitted work: HEAD follows the rename, files stay put
+        await h.OpOk("rename", new { key = "tidy-build-scripts", newTicket = "PROJ-7" });
+        (await h.Branch("A")).ShouldBe("wip/PROJ-7");
+        h.Read("A", "a.txt").ShouldBe("tidy\n");
+        var t = (await h.State()).Tickets.Single();
+        t.Key.ShouldBe("PROJ-7");
+        t.CommitMessage.ShouldBe("chore(PROJ-7): Tidy build scripts");
+
+        // and back to a virtual ticket named after the description
+        await h.OpOk("rename", new { key = "PROJ-7", newTicket = "" });
+        (await h.Branch("A")).ShouldBe("wip/tidy-build-scripts");
+    }
+
+    [Fact]
+    public async Task Rename_to_ticket_in_flight_gets_a_suffix()
+    {
+        await using var h = await Harness.CreateAsync("A", "B");
+        await h.Write("A", "a.txt", "a\n");
+        await h.OpOk("assign", new { ticket = "PROJ-1", description = "One", type = "feat" });
+        await h.OpOk("commit", new { key = "PROJ-1" });
+        await h.Write("B", "b.txt", "b\n");
+        await h.OpOk("assign", new { ticket = "PROJ-2", description = "Two", type = "feat", repos = new[] { "B" } });
+
+        var p = await h.Preview("rename", new { key = "PROJ-1", newTicket = "PROJ-2" });
+        p.Title.ShouldContain("PROJ-2_2");
+        p.Warnings.ShouldContain(w => w.Contains("already in flight"));
+        (await h.OpOk("rename", new { key = "PROJ-1", newTicket = "PROJ-2" })).Key.ShouldBe("PROJ-2_2");
+    }
+
+    [Fact]
+    public async Task Rename_checks_every_origin_and_is_blocked_once_pushed()
+    {
+        await using var h = await Harness.CreateAsync("A", "B");
+        await h.Run(h.Bare("B"), "branch", "feat/PROJ-3", "master");
+        await h.Write("A", "a.txt", "a\n");
+        await h.Write("B", "b.txt", "b\n");
+        await h.OpOk("assign", new { ticket = "PROJ-1", description = "One", type = "feat" });
+
+        var p = await h.OpOk("rename", new { key = "PROJ-1", newTicket = "PROJ-3" });
+        p.Key.ShouldBe("PROJ-3_2");
+        p.Warnings.ShouldContain(w => w.Contains("renamed PROJ-1 to PROJ-3_2"));
+
+        await h.OpOk("commit", new { key = "PROJ-3_2" });
+        await h.OpOk("push", new { key = "PROJ-3_2" });
+        (await h.Preview("rename", new { key = "PROJ-3_2", newTicket = "PROJ-5" })).Blockers.ShouldContain(b => b.Contains("already pushed"));
     }
 
     [Fact]

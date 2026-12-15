@@ -148,6 +148,35 @@ public sealed class OpRunner
         return true;
     }
 
+    /// <summary>
+    /// Takes the operation lock for work that runs outside the op queue but must not overlap an op (the Migrations page
+    /// builds in the working copy). It shows as the running op, so other actions wait; dispose to release. Null when busy.
+    /// </summary>
+    public IDisposable? TryLease(string kind, string title)
+    {
+        if (!_gate.Wait(0)) return null;
+        var progress = new OpProgress { Kind = kind, Title = title };
+        _w.RunningOp = progress;
+        _w.NotifyChanged();
+        return new Lease(() =>
+        {
+            progress.Status = "succeeded";
+            progress.EndedAt = DateTimeOffset.Now;
+            _w.RunningOp = null;
+            _gate.Release();
+            _w.NotifyChanged();
+        });
+    }
+
+    private sealed class Lease(Action release) : IDisposable
+    {
+        private int _done;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _done, 1) == 0) release();
+        }
+    }
+
     public IOperation Get(string kind) =>
         _ops.TryGetValue(kind, out var op) ? op : throw new OpBlockedException($"Unknown operation '{kind}'");
 

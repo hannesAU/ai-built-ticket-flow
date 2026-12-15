@@ -70,8 +70,41 @@ export interface OpPreview {
 
 export interface RepoConfig {
   path: string; name?: string; defaultBranch?: string; mergeMethod: string; requireApproval: boolean
-  buildCommand?: string; testCommand?: string; reviewPrs?: boolean
+  buildCommand?: string; testCommand?: string; reviewPrs?: boolean; releaseTagPattern?: string
 }
+
+/** One repo of a Release page result: the last release tag found and how many commits came after it. */
+export interface ReleaseRepoView {
+  repo: string; baseRef: string; tagPattern: string; tag?: string; tagDate?: string; commits: number; error?: string
+}
+
+export interface ReleaseResult {
+  text: string; repos: ReleaseRepoView[]; warnings: string[]; seconds: number; costUsd?: number; model?: string
+}
+
+/** A DbContext with migrations found in a repo (Migrations page); project paths are repo-relative. */
+export interface EfContextInfo {
+  id: string; name: string; contextProject?: string; migrationsProject: string; startupProject: string; startupRule: string
+  migrations: number; startupOverridden: boolean; notes: string[]; environmentVariables: string[]
+}
+
+export interface DbTarget { server: string; database: string; user: string; error?: string }
+
+/** A user-named environment of a repo; targets says where each context's connection string points (never the password). */
+export interface DbEnvironmentView { name: string; protected: boolean; targets: Record<string, DbTarget> }
+
+export interface MigrationRepoInfo {
+  detection: { repo: string; contexts: EfContextInfo[]; notes: string[] }
+  environments: DbEnvironmentView[]
+}
+
+export interface MigrationRun {
+  action: 'pending' | 'script' | 'apply'; repo: string; context: string; environment: string; target?: DbTarget
+  ok: boolean; error?: string; migrations: { id: string; name: string; applied: boolean }[]; pending: string[]; lastApplied?: string
+  applied: string[]; sql?: string; commands: string[]; warnings: string[]; log: string[]; startedAt: string; seconds: number
+}
+
+export interface MigrationActivity { action: string; repo: string; context: string; environment: string; startedAt: string }
 
 export interface ReviewConfig {
   claudePath?: string; model?: string; timeoutMinutes: number; maxBudgetUsd?: number; botPrs: 'hidden' | 'manual' | 'auto'; instructions?: string
@@ -131,9 +164,10 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message) }
 }
 
-async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+async function call<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, {
     method,
+    signal,
     credentials: 'same-origin',
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -176,6 +210,26 @@ export const api = {
   reviewLog: (id: string) => call<string>('GET', `/api/reviews/log?id=${encodeURIComponent(id)}`),
   open: (repo: string, withApp: 'code' | 'terminal' | 'explorer', path?: string) =>
     call<void>('POST', '/api/open', { repo, with: withApp, path }),
+  releaseCommits: (repos: string[], fetch: boolean, signal?: AbortSignal) =>
+    call<ReleaseResult>('POST', '/api/release/commits', { repos, fetch }, signal),
+  releaseSummary: (repos: string[], fetch: boolean, signal?: AbortSignal) =>
+    call<ReleaseResult>('POST', '/api/release/summary', { repos, fetch }, signal),
+  migrationState: () => call<{ running?: MigrationActivity; lastApply?: MigrationRun }>('GET', '/api/migrations/state'),
+  migrationRepo: (repo: string) => call<MigrationRepoInfo>('GET', `/api/migrations/repo?repo=${encodeURIComponent(repo)}`),
+  migrationConnection: (repo: string, env: string, context: string) =>
+    call<{ connectionString: string }>('GET', `/api/migrations/connection?repo=${encodeURIComponent(repo)}&env=${encodeURIComponent(env)}&context=${encodeURIComponent(context)}`),
+  saveMigrationConnection: (repo: string, env: string, context: string, connectionString: string, isProtected?: boolean) =>
+    call<DbEnvironmentView[]>('PUT', '/api/migrations/connection', { repo, env, context, connectionString, protected: isProtected }),
+  setMigrationEnv: (repo: string, env: string, isProtected: boolean, remove = false) =>
+    call<DbEnvironmentView[]>('PUT', '/api/migrations/env', { repo, env, protected: isProtected, remove }),
+  setMigrationStartup: (repo: string, context: string, project?: string) =>
+    call<MigrationRepoInfo['detection']>('PUT', '/api/migrations/startup', { repo, context, project }),
+  migrationPending: (repo: string, context: string, env: string, signal?: AbortSignal) =>
+    call<MigrationRun>('POST', '/api/migrations/pending', { repo, context, env }, signal),
+  migrationScript: (repo: string, context: string, env: string, signal?: AbortSignal) =>
+    call<MigrationRun>('POST', '/api/migrations/script', { repo, context, env }, signal),
+  migrationApply: (repo: string, context: string, env: string, target: string, expectedPending: string[]) =>
+    call<MigrationRun>('POST', '/api/migrations/apply', { repo, context, env, target, expectedPending }),
 }
 
 export function timeAgo(iso?: string): string {

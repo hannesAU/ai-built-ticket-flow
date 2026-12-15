@@ -203,6 +203,11 @@ export function SettingsView() {
                   </label>
                 )
               })}
+              <label className="field w-160" title="git glob of the tags that mark a release; the newest one on the default branch is the last release (Release page)">
+                <span className="label">Release tags</span>
+                <input className="mono small-input" value={r.releaseTagPattern ?? ''} placeholder="v[0-9]*"
+                  onChange={e => setRepo(i, { releaseTagPattern: e.target.value || undefined })} />
+              </label>
             </div>
           </div>
         ))}

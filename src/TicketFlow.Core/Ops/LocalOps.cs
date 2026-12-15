@@ -12,6 +12,7 @@ public sealed record SyncRequest(string? Repo);
 public sealed record ResolveRequest(string Key, string Repo);
 public sealed record RebaseControlRequest(string Repo, string Action);
 public sealed record MetaRequest(string Key, string Description, string Type);
+public sealed record RenameRequest(string Key, string? NewTicket);
 
 static class P
 {
@@ -708,5 +709,94 @@ public sealed class MetaOp : Operation<MetaRequest>
             ctx.Step(r.Name, "Save description/type");
             await GitOps.SetMetaAsync(ctx.Git(r), req.Key, req.Description, req.Type);
         }
+    }
+}
+
+// ------------------------------------------------------------------ rename ticket
+
+public sealed class RenameOp : Operation<RenameRequest>
+{
+    public override string Kind => "rename";
+    public override string? KeyOf(RenameRequest req) => req.Key;
+
+    /// <summary>The ticket asked for: a number, or (empty) a virtual ticket named after the description.</summary>
+    private static (string? Ticket, string Desc, string Type, List<string> Blockers) Resolve(Workspace w, RenameRequest req)
+    {
+        var blockers = new List<string>();
+        var legs = w.Legs(req.Key);
+        if (legs.Count == 0)
+        {
+            blockers.Add($"No in-flight ticket {req.Key}");
+            return (null, "", TicketKeys.Types[0], blockers);
+        }
+        var (desc, type) = DashboardBuilder.TicketMeta(legs.Select(l => l.Wip));
+        string? ticket;
+        if (string.IsNullOrWhiteSpace(req.NewTicket))
+        {
+            ticket = desc.Trim().Length > 0 ? TicketKeys.VirtualTicket(desc, type) : null;
+            if (ticket is null) blockers.Add("Enter a ticket number, or give the ticket a description first");
+        }
+        else
+        {
+            ticket = TicketKeys.NormalizeTicket(req.NewTicket, w.Config.TicketPrefixes);
+            if (ticket is null) blockers.Add("Enter a ticket number like PROJ-1234, or leave it empty for work without a ticket");
+        }
+        if (ticket is not null && string.Equals(ticket, TicketKeys.TicketOf(req.Key), StringComparison.OrdinalIgnoreCase))
+            blockers.Add($"{req.Key} is already {ticket}");
+
+        foreach (var (r, wip) in legs)
+        {
+            if (r.InProgress is not null) blockers.Add($"{r.Name}: {r.InProgress} in progress");
+            var pr = w.Pr(r, wip);
+            if (wip.PushedSha is not null || wip.RemoteName is not null || pr is not null)
+                blockers.Add($"{r.Name}: already pushed{(wip.RemoteName is null ? "" : $" as {wip.RemoteName}")}{(pr is null ? "" : $" (PR #{pr.Number})")} — renaming would orphan the remote branch and PR");
+        }
+        return (ticket, desc, type, blockers);
+    }
+
+    public override Task<OpPreview> PreviewAsync(Workspace w, RenameRequest req)
+    {
+        var (ticket, desc, type, blockers) = Resolve(w, req);
+        var newKey = ticket is null ? null : TicketKeys.Allocate(ticket, k => AssignOp.IsTaken(w, k));
+        var warnings = new List<string>();
+        if (newKey is not null && newKey != ticket)
+            warnings.Add($"{ticket} is already in flight — this renames to {newKey}");
+        var steps = new List<PreviewStep>();
+        var to = TicketKeys.WipBranch(newKey ?? "…");
+        foreach (var (r, wip) in w.Legs(req.Key))
+            steps.Add(P.S(r.Name, $"Rename {wip.Branch} to {to}", $"git branch -m {wip.Branch} {to}"));
+        if (steps.Count > 0) warnings.Add("The Build & test result and ticket review of the old key are dropped; run them again if needed.");
+        return Task.FromResult(P.Make(Kind, newKey is null ? $"Rename {req.Key}" : $"Rename {req.Key} to {newKey}",
+            newKey is null ? "" : TicketKeys.CommitMessage(type, newKey, desc.Length > 0 ? desc : "…"),
+            steps, warnings, blockers, "Rename", data: new { key = newKey }));
+    }
+
+    public override async Task RunAsync(OpContext ctx, RenameRequest req)
+    {
+        var (ticket, _, _, blockers) = Resolve(ctx.W, req);
+        if (ticket is null || blockers.Count > 0) throw new OpBlockedException(blockers.FirstOrDefault() ?? "No ticket");
+        var legs = OpUtil.RequireLegs(ctx.W, req.Key);
+
+        // unlike assign, check every repo's origin: renames are rare, and a clash would otherwise only surface on push
+        ctx.Step("", $"Check {ticket} is free on origin");
+        var remoteTaken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (r, _) in legs)
+        {
+            var refs = await OpUtil.RemoteTicketBranchesAsync(ctx.Git(r), ticket);
+            if (refs is null) ctx.Warn($"{r.Name}: could not reach origin — the name is checked again on push");
+            else remoteTaken.UnionWith(OpUtil.KeysOfRemoteBranches(refs.Keys));
+        }
+        var newKey = TicketKeys.Allocate(ticket, k => AssignOp.IsTaken(ctx.W, k) || remoteTaken.Contains(k));
+        if (newKey != ticket) ctx.Warn($"{ticket} is already taken — renamed {req.Key} to {newKey}");
+
+        var branch = TicketKeys.WipBranch(newKey);
+        foreach (var (r0, _) in legs)
+        {
+            var r = await ctx.Fresh(r0);
+            var w = r.Wip(req.Key) ?? throw new OpBlockedException($"{r.Name}: branch disappeared");
+            ctx.Step(r.Name, $"Rename {w.Branch} to {branch}");
+            await ctx.Git(r).RunAsync("branch", "-m", w.Branch, branch); // branch config (description/type) moves along
+        }
+        ctx.Progress.Key = newKey;
     }
 }

@@ -39,7 +39,7 @@ export function OpDialog({ kind, initial }: { kind: string; initial: Req }) {
   // auto-close clean successes
   useEffect(() => {
     if (!progress || progress.status !== 'succeeded') return
-    if (kind === 'assign' && progress.key) app.select(progress.key)
+    if ((kind === 'assign' || kind === 'rename') && progress.key) app.select(progress.key)
     if (progress.warnings.length === 0 && progress.links.length === 0) {
       app.toast({ title: progress.title, body: 'Done', tone: 'ok' })
       app.closeDialog()
@@ -245,6 +245,7 @@ function renderFields(kind: string, p: FieldProps) {
     case 'push': return <><MessageFields {...p} /><PushOptions {...p} /></>
     case 'discard-ticket': return <DiscardTicketFields {...p} />
     case 'discard-changes': return <DiscardChangesFields {...p} />
+    case 'rename': return <RenameFields {...p} />
     default: return null
   }
 }
@@ -353,6 +354,18 @@ function MessageFields({ req, setReq, preview }: FieldProps) {
           <TypeToggle value={req.type ?? preview?.data?.type ?? 'feat'} onChange={v => setReq(r => ({ ...r, type: v }))} />
         </div>
       </div>
+    </div>
+  )
+}
+
+function RenameFields({ req, setReq }: FieldProps) {
+  return (
+    <div className="fields">
+      <label className="field grow-0">
+        <span className="label">New ticket <span className="muted">(empty = no ticket number)</span></span>
+        <input autoFocus className="mono" placeholder="PROJ-1234" title="Leave empty to name the work after its description" value={req.newTicket ?? ''} style={{ width: 160 }}
+          onChange={e => setReq(r => ({ ...r, newTicket: e.target.value }))} />
+      </label>
     </div>
   )
 }

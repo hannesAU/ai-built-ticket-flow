@@ -60,6 +60,12 @@ public sealed class RepoConfig
     /// <summary>Poll this repo for other people's open PRs and review each new head commit with Claude Code.</summary>
     public bool ReviewPrs { get; set; }
 
+    /// <summary>
+    /// Release page: git glob of the tags that mark a release (empty = <see cref="Release.ReleaseNotes.DefaultTagPattern"/>).
+    /// The newest matching tag reachable from origin/default is the last release.
+    /// </summary>
+    public string? ReleaseTagPattern { get; set; }
+
     [JsonIgnore]
     public string DisplayName => string.IsNullOrWhiteSpace(Name)
         ? System.IO.Path.GetFileName(Path.TrimEnd('/', '\\'))

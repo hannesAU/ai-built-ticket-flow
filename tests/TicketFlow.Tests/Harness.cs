@@ -20,13 +20,18 @@ public sealed class FakeGitHub(Func<string, string, string?> headOf) : IGitHubCl
     private PrInfo Refresh(PrQuery q, PrInfo p) =>
         p.State == "OPEN" ? p with { HeadSha = headOf(q.Owner, q.HeadBranch) ?? p.HeadSha } : p;
 
-    public Task<Dictionary<PrQuery, PrInfo>> GetPrsAsync(IReadOnlyCollection<PrQuery> queries, CancellationToken ct = default)
+    /// <summary>Runs after a GetPrs response is taken (with the 1-based call number): delay it to simulate a slow round trip.</summary>
+    public Func<int, Task>? AfterGetPrs { get; set; }
+    private int _getPrsCalls;
+
+    public async Task<Dictionary<PrQuery, PrInfo>> GetPrsAsync(IReadOnlyCollection<PrQuery> queries, CancellationToken ct = default)
     {
         var d = new Dictionary<PrQuery, PrInfo>();
         foreach (var q in queries)
             if (Prs.TryGetValue(q, out var p))
                 d[q] = Prs[q] = Refresh(q, p);
-        return Task.FromResult(d);
+        if (AfterGetPrs is { } after) await after(Interlocked.Increment(ref _getPrsCalls));
+        return d;
     }
 
     public Task<PrInfo> CreatePrAsync(string owner, string repo, string head, string @base, string title, string body, bool draft, CancellationToken ct = default)
@@ -119,7 +124,7 @@ public sealed class Harness : IAsyncDisposable
         h.Runner = new OpRunner(h.W,
         [
             new AssignOp(), new CommitOp(), new ResumeOp(), new PushOp(), new CompleteOp(), new DiscardTicketOp(),
-            new DiscardChangesOp(), new RestoreOp(), new SyncOp(), new ResolveOp(), new RebaseControlOp(), new MetaOp(),
+            new DiscardChangesOp(), new RestoreOp(), new SyncOp(), new ResolveOp(), new RebaseControlOp(), new MetaOp(), new RenameOp(),
             new CheckOp(),
         ]);
         await h.W.RescanAllAsync();

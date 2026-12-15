@@ -1,4 +1,5 @@
-import { ReactNode, useEffect, useRef, useState } from 'react'
+import { CSSProperties, ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { CheckView, LegView, Stage, timeAgo } from './api'
 
 const paths: Record<string, string> = {
@@ -33,6 +34,11 @@ const paths: Record<string, string> = {
   lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3',
   flask: 'M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3M7.5 15h9',
   stop: 'M7 7h10v10H7z',
+  edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
+  tag: 'M3.5 12.5V4.5a1 1 0 0 1 1-1h8l8 8-9 9zM8 8h.01',
+  spark: 'M12 3v4M12 17v4M3 12h4M17 12h4M6.5 6.5l2.5 2.5M15 15l2.5 2.5M17.5 6.5L15 9M9 15l-2.5 2.5',
+  copy: 'M9 9h10v11H9zM5 15V4h10',
+  database: 'M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3zM5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3',
 }
 
 export function Icon({ name, size = 16, className }: { name: keyof typeof paths | string; size?: number; className?: string }) {
@@ -107,22 +113,57 @@ export function TypePill({ type }: { type: string }) {
   return <span className={`pill pill-${type}`}>{type}</span>
 }
 
-/** Popover menu anchored to a trigger button. */
+/**
+ * Popover menu anchored to a trigger button. Rendered in a portal with fixed positioning so
+ * ancestors with `overflow: hidden` (e.g. board groups) can't clip it; flips upward when there
+ * isn't room below.
+ */
 export function Menu({ trigger, children, align = 'right' }: { trigger: ReactNode; children: ReactNode; align?: 'left' | 'right' }) {
   const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<CSSProperties>({ visibility: 'hidden' })
   const ref = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  useLayoutEffect(() => {
+    if (!open) { setPos({ visibility: 'hidden' }); return }
+    const place = () => {
+      const anchor = ref.current?.getBoundingClientRect()
+      const menu = menuRef.current
+      if (!anchor || !menu) return
+      const gap = 4, margin = 8
+      const h = menu.offsetHeight, w = menu.offsetWidth
+      const below = window.innerHeight - anchor.bottom - gap - margin
+      const above = anchor.top - gap - margin
+      const top = h <= below || below >= above ? anchor.bottom + gap : Math.max(margin, anchor.top - gap - h)
+      let left = align === 'right' ? anchor.right - w : anchor.left
+      left = Math.min(Math.max(margin, left), window.innerWidth - w - margin)
+      setPos({ top, left, maxHeight: window.innerHeight - margin * 2, overflowY: 'auto' })
+    }
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => { window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true) }
+  }, [open, align])
+
   useEffect(() => {
     if (!open) return
-    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false) }
+    const close = (e: MouseEvent) => {
+      const t = e.target as Node
+      if (!ref.current?.contains(t) && !menuRef.current?.contains(t)) setOpen(false)
+    }
     const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
     document.addEventListener('mousedown', close)
     document.addEventListener('keydown', esc)
     return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc) }
   }, [open])
+
   return (
     <div className="menu-wrap" ref={ref} onClick={e => e.stopPropagation()}>
       <span onClick={() => setOpen(o => !o)}>{trigger}</span>
-      {open && <div className={`menu menu-${align}`} onClick={() => setOpen(false)}>{children}</div>}
+      {open && createPortal(
+        <div ref={menuRef} className="menu menu-floating" style={pos}
+          onClick={e => { e.stopPropagation(); setOpen(false) }}>{children}</div>,
+        document.body)}
     </div>
   )
 }

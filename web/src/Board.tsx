@@ -6,6 +6,12 @@ import { CheckChip, Empty, Icon, Kbd, LegChip, Menu, MenuItem, stageMeta, TypePi
 
 type App = ReturnType<typeof useApp>
 
+/** Why a ticket can't be renamed: its branch is on origin once it's in review. */
+export function renameBlocked(t: TicketView): string | undefined {
+  return t.stage === 'review' || t.stage === 'ready' || t.legs.some(l => l.pr)
+    ? 'Already pushed: renaming would orphan the remote branch and PR' : undefined
+}
+
 /** Opens the review-and-run dialog for a ticket action. */
 export function ticketAction(app: App, t: TicketView, action: string) {
   switch (action) {
@@ -15,8 +21,15 @@ export function ticketAction(app: App, t: TicketView, action: string) {
     case 'complete': return app.openOp('complete', { key: t.key })
     case 'check': return app.openOp('check', { key: t.key })
     case 'discard': return app.openOp('discard-ticket', { key: t.key, closePrs: false, deleteRemote: false })
-    case 'inspect': return app.select(t.key)
+    case 'rename': return app.openOp('rename', { key: t.key, newTicket: '' })
+    case 'inspect': return inspect(app, t)
   }
+}
+
+/** Opens the ticket's drawer and re-checks PR status now (an approval or merge then shows without waiting for the next poll). */
+export function inspect(app: App, t: TicketView): Promise<void> {
+  app.select(t.key)
+  return app.refresh()
 }
 
 export function Board() {
@@ -195,6 +208,11 @@ function TicketRow({ t }: { t: TicketView }) {
   const a = t.actions
   const run = app.state?.runningOp
   const checking = run?.kind === 'check' && run.key === t.key
+  const [inspecting, setInspecting] = useState(false)
+  const onInspect = () => {
+    setInspecting(true)
+    inspect(app, t).finally(() => setInspecting(false))
+  }
   return (
     <div className={`ticket-row ${app.selected === t.key ? 'selected' : ''}`} data-key={t.key}
       onClick={() => app.select(app.selected === t.key ? null : t.key)} role="button" tabIndex={-1}>
@@ -220,7 +238,9 @@ function TicketRow({ t }: { t: TicketView }) {
           <button className={`btn ${t.stage === 'ready' ? 'success' : 'primary'}`} disabled={!primary.enabled} title={primary.reason}
             onClick={() => ticketAction(app, t, t.primaryAction!)}>{primary.label}</button>
         ) : (
-          <button className="btn" onClick={() => app.select(t.key)}>Inspect</button>
+          <button className="btn" disabled={inspecting} title="Open details and re-check PR status" onClick={onInspect}>
+            {inspecting ? 'Checking…' : 'Inspect'}
+          </button>
         )}
         <Menu trigger={<button className="icon-btn" aria-label="More actions"><Icon name="more" /></button>}>
           {t.primaryAction !== 'commit' && <MenuItem icon="check" label={a.commit.label} disabled={!a.commit.enabled} reason={a.commit.reason} onClick={() => ticketAction(app, t, 'commit')} />}
@@ -234,6 +254,7 @@ function TicketRow({ t }: { t: TicketView }) {
             <MenuItem key={l.repo} icon="external" label={`${l.repo} PR #${l.pr!.number}`} onClick={() => window.open(l.pr!.url, '_blank')} />
           ))}
           <MenuItem icon="code" label="Copy commit message" onClick={() => navigator.clipboard?.writeText(t.commitMessage)} />
+          <MenuItem icon="edit" label="Rename…" disabled={!!renameBlocked(t)} reason={renameBlocked(t)} onClick={() => ticketAction(app, t, 'rename')} />
           <div className="menu-sep" />
           <MenuItem icon="trash" label="Discard…" danger onClick={() => ticketAction(app, t, 'discard')} />
         </Menu>

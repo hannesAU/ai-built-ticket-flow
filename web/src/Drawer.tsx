@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, CheckPhase, JournalEntry, LegView, RepoCheck, TicketView, timeAgo } from './api'
 import { useApp } from './store'
-import { ticketAction } from './Board'
+import { renameBlocked, ticketAction } from './Board'
 import { ProgressView } from './OpDialog'
 import { Icon, StatusDot, TypePill } from './ui'
 import { TicketReviewPanel } from './Reviews'
@@ -148,6 +148,8 @@ function ActionBar({ t }: { t: TicketView }) {
           onClick={() => ticketAction(app, t, 'check')}>
           <Icon name="flask" size={14} /> {t.actions.check.label}
         </button>
+        <button className="btn ghost" disabled={!!renameBlocked(t)} title={renameBlocked(t) ?? 'Change the ticket number of this work'}
+          onClick={() => ticketAction(app, t, 'rename')}><Icon name="edit" size={14} /> Rename…</button>
         <button className="btn ghost danger" onClick={() => ticketAction(app, t, 'discard')}><Icon name="trash" size={14} /> Discard…</button>
       </div>
       {next && !next.enabled && next.reason && <div className="why"><Icon name="clock" size={13} /> {next.reason}</div>}

@@ -1,7 +1,7 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError, DashboardState, OpProgress, ReviewsState } from './api'
 
-export type View = 'board' | 'reviews' | 'archive' | 'recovery' | 'settings'
+export type View = 'board' | 'reviews' | 'release' | 'migrations' | 'archive' | 'recovery' | 'settings'
 
 export type Dialog =
   | { type: 'op'; kind: string; req: Record<string, unknown> }

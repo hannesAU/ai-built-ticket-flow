@@ -188,22 +188,32 @@ public sealed class PrPoller(Workspace w, OpRunner runner, EventHub hub, PrRevie
         if (_poke.CurrentCount == 0) _poke.Release();
     }
 
+    /// <summary>Upper bound for one tick, so a hung call skips a tick instead of stopping PR status updates for good.</summary>
+    private static readonly TimeSpan TickTimeout = TimeSpan.FromMinutes(2);
+
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        await w.RescanAllAsync(ct);
+        await Guard("initial rescan", t => w.RescanAllAsync(t), ct);
         while (!ct.IsCancellationRequested)
         {
             if (!runner.Busy && w.Snapshots.Any(s => s.Wips.Count > 0))
-                await w.PollPrsAsync(ct);
+                await Guard("PR status poll", t => w.PollPrsAsync(t), ct);
             if (reviews.AnyEnabled)
-            {
-                try { await reviews.PollAsync(null, ct); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "PR review poll failed"); }
-            }
+                await Guard("PR review poll", t => reviews.PollAsync(null, t), ct);
             var cfg = w.Config;
             var secs = hub.AnyVisible ? cfg.PollSeconds : cfg.BackgroundPollSeconds;
             await _poke.WaitAsync(TimeSpan.FromSeconds(Math.Max(15, secs)), ct);
         }
+    }
+
+    private async Task Guard(string what, Func<CancellationToken, Task> work, CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TickTimeout);
+        try { await work(cts.Token); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) { log.LogWarning("{What} timed out after {Timeout}", what, TickTimeout); }
+        catch (Exception ex) { log.LogWarning(ex, "{What} failed", what); }
     }
 }
 

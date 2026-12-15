@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp } from './store'
-import { ticketAction } from './Board'
+import { renameBlocked, ticketAction } from './Board'
 import { Icon } from './ui'
 
 interface Command { id: string; label: string; hint?: string; icon: string; run(): void }
@@ -23,11 +23,15 @@ export function Palette() {
         if (!a.enabled) continue
         c.push({ id: `${t.key}:${name}`, label: `${a.label.replace('…', '')} ${t.key}`, hint: t.description, icon: icons[name] ?? 'dot', run: () => ticketAction(app, t, name) })
       }
+      if (!renameBlocked(t))
+        c.push({ id: `${t.key}:rename`, label: `Rename ${t.key}`, hint: t.description, icon: 'edit', run: () => ticketAction(app, t, 'rename') })
       c.push({ id: `${t.key}:open`, label: `Open ${t.key}`, hint: t.description, icon: 'chevron', run: () => { app.setView('board'); app.select(t.key) } })
     }
     c.push({ id: 'sync', label: 'Fetch all repos & update default branches', icon: 'arrowDown', run: () => app.openOp('sync', {}) })
     c.push({ id: 'refresh', label: 'Refresh now (rescan + PR status)', icon: 'refresh', run: () => app.refresh() })
     c.push({ id: 'v-board', label: 'Go to Board', icon: 'board', run: () => app.setView('board') })
+    c.push({ id: 'v-release', label: 'Go to Release (unreleased changes)', icon: 'tag', run: () => app.setView('release') })
+    c.push({ id: 'v-migrations', label: 'Go to Migrations (pending EF Core migrations)', icon: 'database', run: () => app.setView('migrations') })
     c.push({ id: 'v-archive', label: 'Go to Archive', icon: 'archive', run: () => app.setView('archive') })
     c.push({ id: 'v-recovery', label: 'Go to Recovery', icon: 'life', run: () => app.setView('recovery') })
     c.push({ id: 'v-settings', label: 'Go to Settings', icon: 'gear', run: () => app.setView('settings') })

@@ -5,7 +5,9 @@ using TicketFlow.Core;
 using TicketFlow.Core.Checks;
 using TicketFlow.Core.Git;
 using TicketFlow.Core.GitHub;
+using TicketFlow.Core.Migrations;
 using TicketFlow.Core.Ops;
+using TicketFlow.Core.Release;
 using TicketFlow.Core.Reviews;
 using TicketFlow.Server;
 
@@ -32,11 +34,17 @@ var workspace = new Workspace(configStore, git, new GitHubClient(() => configSto
 IOperation[] ops =
 [
     new AssignOp(), new CommitOp(), new ResumeOp(), new PushOp(), new CompleteOp(), new DiscardTicketOp(),
-    new DiscardChangesOp(), new RestoreOp(), new SyncOp(), new ResolveOp(), new RebaseControlOp(), new MetaOp(),
+    new DiscardChangesOp(), new RestoreOp(), new SyncOp(), new ResolveOp(), new RebaseControlOp(), new MetaOp(), new RenameOp(),
     new CheckOp(),
 ];
 var runner = new OpRunner(workspace, ops);
 var reviews = new PrReviewService(workspace, new PrReviewStore(paths), new ClaudeCli()) { OpBusy = () => runner.Busy };
+var release = new ReleaseService(workspace, new ClaudeCli(), Path.Combine(paths.DataDir, "release-summary")) { OpBusy = () => runner.Busy };
+var dbConnections = new DbConnectionStore(Path.Combine(paths.ConfigDir, "db-connections.json"));
+var migrations = new MigrationService(workspace, dbConnections, new DotnetEfRunner(), new SqlServerProbe())
+{
+    Lease = title => runner.TryLease("migrations", title),
+};
 var hub = new EventHub(workspace, runner, reviews);
 
 builder.Services.AddSingleton(paths);
@@ -44,6 +52,9 @@ builder.Services.AddSingleton(workspace);
 builder.Services.AddSingleton(runner);
 builder.Services.AddSingleton(hub);
 builder.Services.AddSingleton(reviews);
+builder.Services.AddSingleton(release);
+builder.Services.AddSingleton(dbConnections);
+builder.Services.AddSingleton(migrations);
 builder.Services.AddHostedService<ReviewWorker>();
 builder.Services.AddSingleton<PrPoller>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<PrPoller>());
@@ -97,12 +108,15 @@ var api = app.MapGroup("/api");
 
 api.MapGet("/state", (Workspace w) => w.State());
 
-api.MapGet("/events", async (HttpContext ctx, EventHub h, Workspace w, CancellationToken ct) =>
+api.MapGet("/events", async (HttpContext ctx, EventHub h, Workspace w, PrPoller poller, CancellationToken ct) =>
 {
     ctx.Response.Headers.ContentType = "text/event-stream";
     ctx.Response.Headers.CacheControl = "no-cache";
     ctx.Response.Headers["X-Accel-Buffering"] = "no";
+    var wasVisible = h.AnyVisible;
     var (id, reader) = h.Subscribe();
+    // the poller may be in a long background sleep: refresh PR status now that someone is looking
+    if (!wasVisible) poller.Poke();
     try
     {
         await ctx.Response.WriteAsync(EventHub.Format("state", w.State()), ct);
@@ -131,9 +145,12 @@ api.MapGet("/events", async (HttpContext ctx, EventHub h, Workspace w, Cancellat
     }
 });
 
-api.MapPost("/visible", (EventHub h) =>
+api.MapPost("/visible", (EventHub h, PrPoller poller) =>
 {
+    var wasVisible = h.AnyVisible;
     h.MarkVisible();
+    // back from another tab (e.g. approving the PR on GitHub): don't wait out the slow background interval
+    if (!wasVisible) poller.Poke();
     return Results.NoContent();
 });
 
@@ -173,6 +190,7 @@ api.MapPut("/config", (AppConfig body, Workspace w) =>
     {
         r.BuildCommand = string.IsNullOrWhiteSpace(r.BuildCommand) ? null : r.BuildCommand.Trim();
         r.TestCommand = string.IsNullOrWhiteSpace(r.TestCommand) ? null : r.TestCommand.Trim();
+        r.ReleaseTagPattern = string.IsNullOrWhiteSpace(r.ReleaseTagPattern) ? null : r.ReleaseTagPattern.Trim();
     }
     body.CheckTimeoutMinutes = Math.Clamp(body.CheckTimeoutMinutes, 1, 24 * 60);
     body.Reviews ??= new ReviewConfig();
@@ -356,6 +374,94 @@ api.MapGet("/reviews/log", (string id, PrReviewService r) =>
     return Results.Text(res?.LogFile is { } f && File.Exists(f) ? ReviewLog.Render(f) : "(no log for this review)");
 });
 
+// ---- release: what's unreleased in the ticked repos (only ever on request; the browser aborting cancels it) ----
+api.MapPost("/release/commits", async (ReleaseRequest req, ReleaseService r, CancellationToken ct) =>
+{
+    try { return Results.Ok(await r.CommitsAsync(req.Repos ?? [], req.Fetch, ct)); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+api.MapPost("/release/summary", async (ReleaseRequest req, ReleaseService r, CancellationToken ct) =>
+{
+    try { return Results.Ok(await r.SummariseAsync(req.Repos ?? [], req.Fetch, ct)); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    catch (ReleaseBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
+    catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+// ---- migrations: pending EF Core migrations of one repo's DbContext per environment (only ever on request) ----
+// what the page shows on load: whether something runs right now, and the last apply (survives a page reload)
+api.MapGet("/migrations/state", (MigrationService m) => Results.Ok(new { running = m.Running, lastApply = m.LastApply }));
+
+api.MapGet("/migrations/repo", (string repo, MigrationService m, DbConnectionStore s) => Guard(() =>
+{
+    var rc = m.Repo(repo);
+    return Results.Ok(new { detection = m.Detect(repo), environments = s.Environments(rc.Path) });
+}));
+
+// a connection string leaves the server only when the user asks to see or edit it
+api.MapGet("/migrations/connection", (string repo, string env, string context, MigrationService m, DbConnectionStore s) => Guard(() =>
+{
+    var cs = s.Connection(m.Repo(repo).Path, env, context);
+    return cs is null ? Results.NotFound(new { error = $"No connection string for {context} in {env}" }) : Results.Ok(new { connectionString = cs });
+}));
+
+api.MapPut("/migrations/connection", (MigrationConnectionRequest req, MigrationService m, DbConnectionStore s) => Guard(() =>
+{
+    var rc = m.Repo(req.Repo);
+    if (string.IsNullOrWhiteSpace(req.ConnectionString)) return Results.BadRequest(new { error = "Enter a connection string." });
+    if (SqlTarget.Describe(req.ConnectionString).Error is { } bad) return Results.BadRequest(new { error = bad });
+    if (!m.Detect(req.Repo).Contexts.Any(c => c.Id == req.Context)) return Results.BadRequest(new { error = $"{req.Context} isn't a DbContext with migrations in {rc.DisplayName}" });
+    s.SetConnection(rc.Path, req.Env, req.Context, req.ConnectionString, req.Protected);
+    return Results.Ok(s.Environments(rc.Path));
+}));
+
+api.MapPut("/migrations/env", (MigrationEnvRequest req, MigrationService m, DbConnectionStore s) => Guard(() =>
+{
+    var rc = m.Repo(req.Repo);
+    if (req.Remove) s.RemoveEnvironment(rc.Path, req.Env);
+    else s.SetProtected(rc.Path, req.Env, req.Protected);
+    return Results.Ok(s.Environments(rc.Path));
+}));
+
+api.MapPut("/migrations/startup", (MigrationStartupRequest req, MigrationService m, DbConnectionStore s) => Guard(() =>
+{
+    var rc = m.Repo(req.Repo);
+    if (!string.IsNullOrWhiteSpace(req.Project))
+    {
+        var full = Path.GetFullPath(Path.Combine(rc.Path, req.Project));
+        if (!full.StartsWith(Path.GetFullPath(rc.Path).TrimEnd('\\', '/') + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !full.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+            return Results.BadRequest(new { error = $"{req.Project} isn't a .csproj in {rc.DisplayName}" });
+    }
+    s.SetStartupProject(rc.Path, req.Context, req.Project);
+    return Results.Ok(m.Detect(req.Repo));
+}));
+
+api.MapPost("/migrations/pending", (MigrationRequest req, MigrationService m, CancellationToken ct) =>
+    GuardAsync(() => m.PendingAsync(req.Repo, req.Context, req.Env, ct)));
+
+api.MapPost("/migrations/script", (MigrationRequest req, MigrationService m, CancellationToken ct) =>
+    GuardAsync(() => m.ScriptAsync(req.Repo, req.Context, req.Env, ct)));
+
+// not tied to the request: an apply runs to completion even if the browser goes away
+api.MapPost("/migrations/apply", (MigrationApplyRequest req, MigrationService m) =>
+    GuardAsync(() => m.ApplyAsync(req.Repo, req.Context, req.Env, req.Target, req.ExpectedPending ?? [])));
+
+static IResult Guard(Func<IResult> f)
+{
+    try { return f(); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+}
+
+static async Task<IResult> GuardAsync(Func<Task<MigrationRun>> f)
+{
+    try { return Results.Ok(await f()); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    catch (MigrationBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
+    catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+}
+
 // ---- operations ----
 api.MapPost("/ops/{kind}/preview", async (string kind, JsonElement body, OpRunner r) =>
 {
@@ -408,6 +514,12 @@ record DiscoverRequest(string Folder);
 record ReviewPollRequest(string? Repo);
 record ReviewPrRequest(string Pr);
 record TicketReviewRequest(string Key, string? Repo);
+record ReleaseRequest(List<string>? Repos, bool Fetch);
+record MigrationRequest(string Repo, string Context, string Env);
+record MigrationApplyRequest(string Repo, string Context, string Env, string Target, List<string>? ExpectedPending);
+record MigrationConnectionRequest(string Repo, string Context, string Env, string ConnectionString, bool? Protected);
+record MigrationEnvRequest(string Repo, string Env, bool Protected, bool Remove);
+record MigrationStartupRequest(string Repo, string Context, string? Project);
 record ExcludedPreviewRequest(List<string>? Globs, bool UseClaudeHook, string? ClaudeSettingsPath);
 record OpenRequest(string Repo, string? Path, string? With);
 record BackupView(string Repo, string Kind, string Ref, string Sha, DateTimeOffset Date, string Title, string Detail);

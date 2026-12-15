@@ -51,6 +51,7 @@ On first run, open **Settings**:
 | **Resume / Re-open** (`r`) | Switches to the ticket's branches and undoes the commit, so the changes are uncommitted again. If another ticket has work in progress in that repo, it is committed first ("auto-park"). |
 | **Move to PR / Update PRs** (`p`) | Squashes and rebases onto `origin/master` without touching your working copy. Then it pushes `feat/PROJ-1234` with `--force-with-lease` and creates or updates the PR (title only). It refuses if someone else pushed to the branch, unless you tick "Overwrite". |
 | **Complete…** | Re-checks every PR. In configured repo order it squash-merges each one, pinned to the expected head sha, and deletes its remote branch. Only after every PR is merged does it delete the local `wip/` branches. Then it pulls `master` and archives the ticket. |
+| **Rename…** | Changes the ticket number, e.g. `wip/PROJ-1234` → `wip/PROJ-5678`, by renaming the `wip/` branch in every repo of the ticket. Your files, commit, description and type stay as they are. Leave the number empty to name the work after its description instead. If the new number is already taken locally or on any repo's origin, the ticket gets the next free `_n` suffix. Only possible before the ticket is first pushed. |
 | **Discard…** | Backs up first. Deleted branches are kept under `refs/ticket-flow/trash/…` and can be restored from **Recovery**. |
 | **Build & test** (`t`) | Builds and runs the unit tests of every repo in the ticket, in your working copy. See below. |
 
@@ -106,6 +107,55 @@ You can review your own ticket at any point while it still has a local `wip/` br
 - **When it's stale:** the result is marked *stale* once the code changes, in the same way Build & test results are. A new run checks whether each concern from the previous run was fixed. Reviews are dropped when the ticket is completed or discarded.
 - **Live test:** `TICKETFLOW_LIVE_CLAUDE=1 dotnet test --filter Live_review` runs a real Haiku review of a temporary ticket. It checks that the excluded file can't be read.
 
+## Release (unreleased changes)
+
+The **Release** page shows what's waiting to be released, as text you can paste into Slack. It doesn't create a release, and nothing on it runs until you press a button. There's no polling.
+
+- **Pick the repos:** tick the repos to check. Ticket Flow remembers your ticks in this browser.
+- **Last release:** the newest tag matching `v[0-9]*` that is reachable from `origin/<default branch>`. If a repo tags its releases another way, set **Release tags** for it under Settings → Repositories (a git glob such as `release-*`). A repo with no matching tag is reported as skipped.
+- **Fetch first** (on by default) runs `git fetch --tags origin <default branch>` in each ticked repo, so new commits and tags are included. It's skipped, with a warning, while another action is running.
+- **List commits** lists the first-parent commits since that tag, newest first, under each repo name, so a merged PR appears once. For a GitHub merge commit, the PR title is shown instead of "Merge pull request #…".
+- **Summarise changes with Claude** gives Claude Code the commit messages and changed file names of every repo that has unreleased commits. Claude writes one line per change, under 15 words, with its ticket numbers:
+
+  ```
+  - agridigital-api
+  -- Supplier fields are optional for buyer intake bulk imports (FN-6744)
+  -- Unmanaged buyer receivals can be reversed (FN-6686)
+  ```
+
+  Claude may merge several commits or tickets into one line when they are the same change. It runs headless with **no tools at all**: no file, shell or network access, and no MCP servers. It uses the executable, model, timeout and budget from Settings → PR reviews. Only one summary runs at a time. **Cancel** stops it. The last prompt and run log are kept in `%LOCALAPPDATA%\ticket-flow\release-summary\`.
+
+The result is shown as a bulleted list: each repo name in bold, with its changes nested under it. **Copy** puts it on the clipboard as formatted text, so it pastes into Slack as real bullets. Where formatting isn't supported it pastes as plain `•`/`◦` bullets. **Edit** lets you change the text before you copy it.
+
+## Migrations (pending EF Core migrations)
+
+The **Migrations** page shows the EF Core migrations that a database doesn't have yet, and applies them. It uses the code in your working copy as it is right now: it runs no git commands and makes no GitHub calls, and nothing runs until you press a button. There's no polling.
+
+1. **Pick a repository.** Ticket Flow finds its DbContexts from the files on disk. It doesn't use Claude for this.
+2. **Pick the DbContext** if the repo has more than one (orgs-and-users has two).
+3. **Pick or add an environment.** Environments are names you choose (Dev, Stg, Preprod, Prod…), kept per repo, with one connection string per DbContext. The first time you use an environment for a DbContext, the page asks for its connection string. Mark an environment **Protected** to make Apply ask you to type its name. Names containing "prod" start out protected.
+4. **View pending migrations.** Ticket Flow connects first. If the login fails, the database doesn't exist or you have no access, it says which, together with SQL Server's own message. It then runs `dotnet ef migrations list` and shows what is pending.
+5. **Show SQL** (optional) shows the script for the pending range (`dotnet ef migrations script`).
+6. **Apply…** shows the server, database, login and the migrations, in order, before anything runs. It then lists the pending migrations again and only goes ahead if they are exactly the ones you reviewed. It runs `dotnet ef database update <last one you reviewed>`, so a migration that appears in the meantime is never applied unseen. Once started, an apply runs to completion even if you close the page. Reopening the page shows its result.
+
+**How a DbContext is found.** Each `*ModelSnapshot.cs` with `[DbContext(typeof(X))]` is one DbContext. The project that holds it is the migrations project (`--project`). X's declaration gives its namespace (`--context`); test projects are ignored, and if two classes share the name, the snapshot's `using`s decide. The startup project (`--startup-project`) is decided by the first of these rules that matches:
+
+- **a.** An `IDesignTimeDbContextFactory<X>` in the DbContext's project or the migrations project, where the migrations project references `Microsoft.EntityFrameworkCore.Design`. The startup project is then the migrations project.
+- **b.** The project that calls `MigrationsAssembly("<migrations assembly>")`.
+- **c.** A web or exe project that references the migrations project.
+- **d.** The migrations project itself.
+
+**Detected as…** on the page shows the result and the rule that produced it. You can change the startup project there.
+
+**Connection strings** are passed to `dotnet ef` with `--connection`. A design-time factory may instead read its connection string from an environment variable or a configuration key. The variable names it reads, as far as they can be seen in the factory's code, are set to the same connection string for the `dotnet ef` process only. If the factory still fails and the error names an environment variable it missed, that variable is set and the command runs once more.
+
+Every action also checks the applied migrations `dotnet ef` reports against the database's own `__EFMigrationsHistory` table. If they differ, `dotnet ef` talked to another database, so the action stops with an error and nothing is applied.
+
+- **What `dotnet ef` needs:** `dotnet ef` builds the startup project in your working copy, so other Ticket Flow actions wait while it runs, and it won't start while one is running. It uses a local `dotnet-ef` tool from `.config/dotnet-tools.json` if the repo has one, otherwise the global one (`dotnet tool install --global dotnet-ef`). Each command stops after the Build & test timeout in Settings.
+- **Where connection strings live:** `db-connections.json` next to `config.json`, never in `config.json` itself. On Windows each connection string is encrypted with DPAPI for your Windows user; elsewhere the file is readable by you only. A connection string is only sent to the browser when you press **Show** or **Edit**. The password and the full connection string are replaced with `***` in every command and log line the page shows.
+- **SQL Server only:** the connection check and the history cross-check use SQL Server.
+- **Live test:** `TICKETFLOW_LIVE_EF=C:\code\some-repo dotnet test --filter Live_ef_list` builds that repo and runs the real `dotnet ef migrations list --no-connect` for each DbContext it finds. No database is touched.
+
 Keyboard: `Ctrl+K` command palette · `j`/`k` move · `Enter` open · `Esc` close · `c` commit · `r` resume · `p` PR · `t` build & test · `a` assign. Deep link to a ticket: `/#PROJ-1234`.
 
 ## Where state lives
@@ -114,6 +164,7 @@ Everything in flight comes from git, so using git by hand alongside the tool is 
 
 - Ticket description and type: `branch.wip/<key>.description` and `.ticketflowType` in each repo's `.git/config`.
 - Last pushed sha and remote branch name: `.ticketflowPushed` and `.ticketflowRemote` in the same place.
+- Migrations page environments and connection strings (encrypted): `%APPDATA%\ticket-flow\db-connections.json`.
 - Config: `%APPDATA%\ticket-flow\config.json`. It's personal (your repo paths, GitHub account, Jira URL) and lives outside the repo, so it's never committed. On first run it's created from the checked-in [`config.example.json`](config.example.json), without the example's placeholder repos and Jira URL. Edit it in Settings, or by hand while the server is stopped. The example shows every field; anything you leave out takes the default shown there.
 - Archive, op journal, trash index and login token: `%LOCALAPPDATA%\ticket-flow\`
 - Latest Build & test result per in-flight ticket: `checks.json` in the same folder, with each command's full output under `check-logs\<key>\`. Results and logs of tickets no longer in flight are pruned on the next run.

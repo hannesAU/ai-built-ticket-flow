@@ -21,7 +21,9 @@ public static partial class CommandRunner
     public static string StripAnsi(string s) => s.Contains('\x1B') ? Ansi().Replace(s, "") : s;
 
     /// <exception cref="OperationCanceledException">When <paramref name="ct"/> is cancelled (the process is killed first).</exception>
-    public static async Task<CommandOutcome> RunAsync(CheckCommand cmd, Action<string> onLine, TimeSpan timeout, CancellationToken ct)
+    /// <param name="environment">Extra environment variables for the process (set last, so they win).</param>
+    public static async Task<CommandOutcome> RunAsync(CheckCommand cmd, Action<string> onLine, TimeSpan timeout, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? environment = null)
     {
         var psi = new ProcessStartInfo(cmd.FileName)
         {
@@ -44,6 +46,8 @@ public static partial class CommandRunner
         psi.Environment["MSBUILDTERMINALLOGGER"] = "off";
         psi.Environment["NO_COLOR"] = "1";
         psi.Environment["FORCE_COLOR"] = "0";
+        if (environment is not null)
+            foreach (var (k, v) in environment) psi.Environment[k] = v;
 
         var sw = Stopwatch.StartNew();
         var gate = new Lock();

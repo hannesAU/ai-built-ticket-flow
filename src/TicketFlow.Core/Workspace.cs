@@ -13,6 +13,7 @@ public sealed class Workspace
     private Dictionary<string, RepoSnapshot> _snaps = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<PrQuery, PrInfo> _prs = new();
     private readonly Dictionary<string, PrStatus> _lastStatus = new();
+    private readonly SemaphoreSlim _pollGate = new(1, 1);
     private GitHubView _gh = new(null, true, null, null);
     private long _version;
     private ExcludeMatcher? _matcher;
@@ -129,28 +130,40 @@ public sealed class Workspace
     }
 
     /// <summary>Refreshes PR info for every wip branch from GitHub (one GraphQL round trip per 25 branches).</summary>
+    /// <remarks>
+    /// Polls run one at a time (the background poller, a manual refresh and the poll after an op can overlap), so an
+    /// older, slower response never overwrites a newer one and each status transition is announced once.
+    /// </remarks>
     public async Task PollPrsAsync(CancellationToken ct = default)
     {
-        var queries = Snapshots
-            .Where(s => s.GitHubOwner is not null && s.GitHubRepo is not null)
-            .SelectMany(s => s.Wips.Select(w => new PrQuery(s.GitHubOwner!, s.GitHubRepo!, w.RemoteBranch)))
-            .Distinct()
-            .ToList();
+        await _pollGate.WaitAsync(ct);
         try
         {
-            var user = await GitHub.GetViewerAsync(ct);
-            var prs = await GitHub.GetPrsAsync(queries, ct);
-            lock (_lock)
+            var queries = Snapshots
+                .Where(s => s.GitHubOwner is not null && s.GitHubRepo is not null)
+                .SelectMany(s => s.Wips.Select(w => new PrQuery(s.GitHubOwner!, s.GitHubRepo!, w.RemoteBranch)))
+                .Distinct()
+                .ToList();
+            try
             {
-                _prs = prs;
-                _gh = new GitHubView(user, true, null, DateTimeOffset.Now);
+                var user = await GitHub.GetViewerAsync(ct);
+                var prs = await GitHub.GetPrsAsync(queries, ct);
+                lock (_lock)
+                {
+                    _prs = prs;
+                    _gh = new GitHubView(user, true, null, DateTimeOffset.Now);
+                }
+                RaiseTransitions();
             }
-            RaiseTransitions();
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lock (_lock)
+                    _gh = _gh with { Ok = false, Error = ex.Message, LastPoll = DateTimeOffset.Now };
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        finally
         {
-            lock (_lock)
-                _gh = _gh with { Ok = false, Error = ex.Message, LastPoll = DateTimeOffset.Now };
+            _pollGate.Release();
         }
         NotifyChanged();
     }

@@ -52,6 +52,7 @@ public sealed class GitHubClient(Func<string> user) : IGitHubClient
     private readonly HttpClient _http = new() { BaseAddress = new Uri("https://api.github.com/"), Timeout = TimeSpan.FromSeconds(30) };
     private (string User, string Token, DateTime At)? _token;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
+    private static readonly TimeSpan GhTimeout = TimeSpan.FromSeconds(20);
 
     private async Task<string> TokenAsync(CancellationToken ct)
     {
@@ -71,9 +72,25 @@ public sealed class GitHubClient(Func<string> user) : IGitHubClient
                 psi.ArgumentList.Add(u);
             }
             using var p = Process.Start(psi) ?? throw new GitHubException("Could not start gh");
-            var stdout = await p.StandardOutput.ReadToEndAsync(ct);
-            var stderr = await p.StandardError.ReadToEndAsync(ct);
-            await p.WaitForExitAsync(ct);
+            // a hung gh (keyring prompt, network) must not hold the lock forever: every GitHub call waits on it
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(GhTimeout);
+            string stdout, stderr;
+            try
+            {
+                var outTask = p.StandardOutput.ReadToEndAsync(timeout.Token);
+                var errTask = p.StandardError.ReadToEndAsync(timeout.Token);
+                await Task.WhenAll(outTask, errTask);
+                stdout = outTask.Result;
+                stderr = errTask.Result;
+                await p.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                if (ct.IsCancellationRequested) throw;
+                throw new GitHubException($"gh auth token timed out after {GhTimeout.TotalSeconds:0}s");
+            }
             if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
                 throw new GitHubException($"gh auth token failed{(string.IsNullOrWhiteSpace(u) ? "" : $" for {u}")}: {stderr.Trim()}");
             _token = (u, stdout.Trim(), DateTime.UtcNow);

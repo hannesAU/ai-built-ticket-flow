@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { api, timeAgo } from './api'
 import { Board, ticketAction } from './Board'
 import { TicketDrawer } from './Drawer'
@@ -8,10 +8,14 @@ import { useApp, View } from './store'
 import { Icon, Kbd, StatusDot } from './ui'
 import { ArchiveView, RecoveryView, SettingsView } from './Views'
 import { ReviewsView } from './Reviews'
+import { ReleaseView } from './Release'
+import { MigrationsView } from './Migrations'
 
 const views: [View, string, string][] = [
   ['board', 'Board', 'board'],
   ['reviews', 'PR reviews', 'pr'],
+  ['release', 'Release', 'tag'],
+  ['migrations', 'Migrations', 'database'],
   ['archive', 'Archive', 'archive'],
   ['recovery', 'Recovery', 'life'],
   ['settings', 'Settings', 'gear'],
@@ -20,6 +24,9 @@ const views: [View, string, string][] = [
 export function App() {
   const app = useApp()
   useShortcuts()
+  // the Migrations page mounts on first visit, then stays mounted so a running action and its result survive switching pages
+  const [migrationsSeen, setMigrationsSeen] = useState(app.view === 'migrations')
+  useEffect(() => { if (app.view === 'migrations') setMigrationsSeen(true) }, [app.view])
 
   if (app.authError)
     return (
@@ -68,8 +75,11 @@ export function App() {
       {s.runningOp && !app.dialog && (
         <div className="running-banner">
           <span className="spinner" /> {s.runningOp.title} — running…
-          {s.runningOp.kind === 'check' && <span className="muted small">other actions wait until it finishes</span>}
+          {(s.runningOp.kind === 'check' || s.runningOp.kind === 'migrations') && <span className="muted small">other actions wait until it finishes</span>}
           <span className="grow" />
+          {s.runningOp.kind === 'migrations' && app.view !== 'migrations' && (
+            <button className="btn small ghost" onClick={() => app.setView('migrations')}>Show</button>
+          )}
           {s.runningOp.key && s.runningOp.kind === 'check' && (
             <button className="btn small ghost" onClick={() => { app.setView('board'); app.select(s.runningOp!.key!, 'checks') }}>Show</button>
           )}
@@ -84,6 +94,9 @@ export function App() {
       <main className="main">
         {app.view === 'board' && <Board />}
         {app.view === 'reviews' && <ReviewsView />}
+        {/* kept mounted so a running summary and its result survive switching pages */}
+        <div hidden={app.view !== 'release'}><ReleaseView /></div>
+        {migrationsSeen && <div hidden={app.view !== 'migrations'}><MigrationsView /></div>}
         {app.view === 'archive' && <ArchiveView />}
         {app.view === 'recovery' && <RecoveryView />}
         {app.view === 'settings' && <SettingsView />}
