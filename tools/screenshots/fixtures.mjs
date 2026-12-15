@@ -171,16 +171,82 @@ export const reviews = {
   tickets: [{ key: 'PROJ-1421', status: 'reviewed', stale: false, staleRepos: [], reviews: [ticketReview] }],
 }
 
-export const pushPreview = {
-  kind: 'push', title: 'Move PROJ-1418 to PR', summary: 'feat(PROJ-1418): Show order history on the account page',
-  buttonLabel: 'Push & create PRs', destructive: false, warnings: ['shared: origin/main moved 2 commits since this branch was made. It will be rebased onto it.'], blockers: [],
-  data: { description: 'Show order history on the account page', type: 'feat' },
-  steps: [
-    { repo: 'web', text: 'Squash 1 commit and rebase onto origin/main (off to the side, your working copy is untouched)', commands: ['git fetch origin', 'git commit-tree … -p origin/main'] },
-    { repo: 'web', text: 'Push feat/PROJ-1418 with --force-with-lease', commands: ['git push --force-with-lease origin <sha>:refs/heads/feat/PROJ-1418'] },
-    { repo: 'web', text: 'Create PR “feat(PROJ-1418): Show order history on the account page” → main', commands: ['POST /repos/example-org/web/pulls'] },
-    { repo: 'shared', text: 'Squash 1 commit and rebase onto origin/main (2 new commits upstream)', commands: ['git fetch origin', 'git commit-tree … -p origin/main'] },
-    { repo: 'shared', text: 'Push feat/PROJ-1418 with --force-with-lease', commands: ['git push --force-with-lease origin <sha>:refs/heads/feat/PROJ-1418'] },
-    { repo: 'shared', text: 'Create PR “feat(PROJ-1418): Show order history on the account page” → main', commands: ['POST /repos/example-org/shared/pulls'] },
+// Release page: "Summarise changes with Claude" across the three repos
+export const releaseSummary = {
+  text: [
+    '- api',
+    '-- Nightly export retries failed batches with backoff (PROJ-1421)',
+    '-- Password reset requests are rate-limited per account and IP (PROJ-1409)',
+    '-- Request logs are written as structured JSON (PROJ-1397)',
+    '-- Tax totals on invoices round per line, not per invoice (PROJ-1384)',
+    '- web',
+    '-- Account page shows order history with paging (PROJ-1418)',
+    '-- Customer list searches server-side, query kept in the URL (PROJ-1415)',
+    '-- date-fns upgraded to v4 (PROJ-1420)',
+    '- shared',
+    '-- OrderSummary model shared between api and web (PROJ-1418)',
+  ].join('\n'),
+  repos: [
+    { repo: 'api', baseRef: 'origin/main', tagPattern: 'v[0-9]*', tag: 'v2.14.0', tagDate: ago(60 * 24 * 9), commits: 6 },
+    { repo: 'web', baseRef: 'origin/main', tagPattern: 'v[0-9]*', tag: 'v2.14.0', tagDate: ago(60 * 24 * 9), commits: 4 },
+    { repo: 'shared', baseRef: 'origin/main', tagPattern: 'v[0-9]*', tag: 'v1.8.2', tagDate: ago(60 * 24 * 16), commits: 1 },
   ],
+  warnings: [], seconds: 19, costUsd: 0.042, model: 'claude-sonnet-5-5',
+}
+
+// Migrations page: the api repo has two DbContexts; Stg is two migrations behind
+const appCtx = 'Example.Api.Data.AppDbContext'
+const auditCtx = 'Example.Api.Audit.AuditDbContext'
+const target = (env, db) => ({ server: `sql-${env}.example.internal`, database: db, user: 'migrator' })
+export const migrationRepo = {
+  detection: {
+    repo: 'api', notes: [],
+    contexts: [
+      { id: appCtx, name: 'AppDbContext', contextProject: 'Example.Api.Data/Example.Api.Data.csproj', migrationsProject: 'Example.Api.Data/Example.Api.Data.csproj',
+        startupProject: 'Example.Api/Example.Api.csproj', startupRule: 'c. a web project that references the migrations project', migrations: 48,
+        startupOverridden: false, notes: [], environmentVariables: [] },
+      { id: auditCtx, name: 'AuditDbContext', contextProject: 'Example.Api.Audit/Example.Api.Audit.csproj', migrationsProject: 'Example.Api.Audit/Example.Api.Audit.csproj',
+        startupProject: 'Example.Api.Audit/Example.Api.Audit.csproj', startupRule: 'a. IDesignTimeDbContextFactory<AuditDbContext> in the migrations project', migrations: 11,
+        startupOverridden: false, notes: [], environmentVariables: ['AUDIT_DB'] },
+    ],
+  },
+  environments: [
+    { name: 'Dev', protected: false, targets: { [appCtx]: target('dev', 'example_app'), [auditCtx]: target('dev', 'example_audit') } },
+    { name: 'Stg', protected: false, targets: { [appCtx]: target('stg', 'example_app'), [auditCtx]: target('stg', 'example_audit') } },
+    { name: 'Prod', protected: true, targets: { [appCtx]: target('prod', 'example_app') } },
+  ],
+}
+
+const migs = [
+  ['20261020093412', 'AddExportRuns', true],
+  ['20261104141502', 'AddInvoiceLineRounding', true],
+  ['20261118080933', 'AddPasswordResetAttempts', true],
+  ['20261202113045', 'AddExportRunAttempts', false],
+  ['20261209154210', 'AddOrderSummaryIndex', false],
+].map(([ts, name, applied]) => ({ id: `${ts}_${name}`, name, applied }))
+
+export const migrationPending = {
+  action: 'pending', repo: 'api', context: appCtx, environment: 'Stg', target: target('stg', 'example_app'), ok: true,
+  migrations: migs, pending: migs.filter(m => !m.applied).map(m => m.id), lastApplied: '20261118080933_AddPasswordResetAttempts',
+  applied: [], warnings: [], startedAt: ago(0.3), seconds: 24,
+  commands: ['dotnet ef migrations list --project Example.Api.Data --startup-project Example.Api --context ' + appCtx + ' --connection ***'],
+  log: ['Build started...', 'Build succeeded.'],
+}
+
+export const migrationScript = {
+  ...migrationPending, action: 'script',
+  sql: [
+    'BEGIN TRANSACTION;',
+    'ALTER TABLE [ExportRuns] ADD [Attempts] int NOT NULL DEFAULT 0;',
+    '',
+    'INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion])',
+    "VALUES (N'20261202113045_AddExportRunAttempts', N'10.0.0');",
+    '',
+    'CREATE INDEX [IX_OrderSummaries_CustomerId_PlacedAt] ON [OrderSummaries] ([CustomerId], [PlacedAt] DESC);',
+    '',
+    'INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion])',
+    "VALUES (N'20261209154210_AddOrderSummaryIndex', N'10.0.0');",
+    '',
+    'COMMIT;',
+  ].join('\n'),
 }
