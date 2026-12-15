@@ -88,7 +88,7 @@ public sealed class MigrationService(Workspace w, DbConnectionStore store, IEfRu
             try
             {
                 var r = await Ef(run, c, log, ["migrations", "script", run.LastApplied ?? "0", run.Pending[^1], "--output", file,
-                    .. EfCli.Common(c.Root, c.Info, cs, build: false)], ct);
+                    .. EfCli.Common(c.Root, c.Info, connectionString: null, build: false)], ct); // script has no --connection
                 if (!r.Ok) Fail(run, EfCli.Failure("Generating the SQL", r));
                 else run.Sql = log.Apply(await File.ReadAllTextAsync(file, ct));
             }

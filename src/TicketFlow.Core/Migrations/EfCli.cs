@@ -55,12 +55,17 @@ public static class EfCli
     public const string ErrorPrefix = "error:   ";
     public const string WarnPrefix = "warn:    ";
 
-    public static List<string> Common(string repoRoot, EfContextInfo c, string connectionString, bool build) =>
+    /// <summary>
+    /// Options shared by every dotnet ef command. <paramref name="connectionString"/> is null for commands that don't
+    /// connect and so have no --connection option (migrations script); the design-time factory still gets it through
+    /// <see cref="Environment"/>.
+    /// </summary>
+    public static List<string> Common(string repoRoot, EfContextInfo c, string? connectionString, bool build) =>
     [
         "--project", Path.GetFullPath(Path.Combine(repoRoot, c.MigrationsProject)),
         "--startup-project", Path.GetFullPath(Path.Combine(repoRoot, c.StartupProject)),
         "--context", c.Id,
-        "--connection", connectionString,
+        .. connectionString is null ? Array.Empty<string>() : ["--connection", connectionString],
         "--prefix-output", "--no-color",
         .. build ? Array.Empty<string>() : ["--no-build"],
     ];

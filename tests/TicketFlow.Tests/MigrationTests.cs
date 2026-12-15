@@ -571,6 +571,8 @@ public class MigrationServiceTests
         run.Sql.ShouldBe("CREATE TABLE Region (Id int);");
         var script = ef.Calls.Single(c => c[1] == "script");
         script[2..4].ShouldBe([All[0], All[2]]);
+        script.ShouldNotContain("--connection"); // dotnet ef migrations script rejects it
+        ef.Calls.Where(c => c[1] == "list").ShouldAllBe(c => c.Contains("--connection"));
     }
 
     [Fact]
